@@ -3,6 +3,7 @@ import { generateJD, addApplication } from "../api";
 
 export default function FromJD({ profile, resumeText, onDraftCreated, toast, setGlobalLoading }) {
   const [jdText, setJdText] = useState("");
+  const [customAsk, setCustomAsk] = useState("");
   const [overrideEmail, setOverrideEmail] = useState("");
   const [overrideTitle, setOverrideTitle] = useState("");
   const [tone, setTone] = useState("Natural and conversational builder");
@@ -29,6 +30,7 @@ export default function FromJD({ profile, resumeText, onDraftCreated, toast, set
         override_email: overrideEmail,
         override_title: overrideTitle,
         tone: tone,
+        custom_ask: customAsk,
       });
 
       setExtracted({
@@ -53,6 +55,7 @@ export default function FromJD({ profile, resumeText, onDraftCreated, toast, set
       });
 
       setJdText("");
+      setCustomAsk("");
       setOverrideEmail("");
       setOverrideTitle("");
       if (onDraftCreated) onDraftCreated(res.id);
@@ -78,6 +81,17 @@ export default function FromJD({ profile, resumeText, onDraftCreated, toast, set
           value={jdText}
           onChange={(e) => setJdText(e.target.value)}
           style={{ minHeight: 200 }}
+        />
+      </div>
+
+      <div className="form-group">
+        <label className="form-label">Specific Ask / Custom Notes (optional)</label>
+        <textarea
+          className="form-textarea"
+          placeholder="e.g. Mention I am based in Pune and available for WFO immediately, ask for a 15-min chat, or highlight my Innomatics R&D experience..."
+          value={customAsk}
+          onChange={(e) => setCustomAsk(e.target.value)}
+          style={{ minHeight: 65 }}
         />
       </div>
 

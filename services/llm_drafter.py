@@ -64,149 +64,152 @@ def _get_api_key() -> str:
 
 
 def _get_model_name() -> str:
-    return os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip('" ')
+    return os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip('" ')
+
+
+def _get_model_candidates() -> List[str]:
+    """Return primary model followed by reliable fallbacks for 503/429 resilience."""
+    primary = _get_model_name()
+    fallbacks = ["gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-flash-latest"]
+    models = [primary]
+    for m in fallbacks:
+        if m not in models:
+            models.append(m)
+    return models
+
+
+def _detect_image_mime_type(image_bytes: bytes) -> str:
+    """Detect image MIME type from magic bytes."""
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_bytes.startswith(b"GIF87a") or image_bytes.startswith(b"GIF89a"):
+        return "image/gif"
+    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
+def _extract_candidate_text(data: Dict[str, Any]) -> str:
+    """Safely extract text from Gemini response payload."""
+    candidates = data.get("candidates") or []
+    if not candidates:
+        block_reason = data.get("promptFeedback", {}).get("blockReason", "No candidates returned")
+        raise ValueError(f"Gemini returned no response ({block_reason}).")
+    parts = candidates[0].get("content", {}).get("parts") or []
+    texts = [p["text"] for p in parts if isinstance(p, dict) and "text" in p]
+    if not texts:
+        finish_reason = candidates[0].get("finishReason", "UNKNOWN")
+        raise ValueError(f"Gemini returned empty content (finishReason: {finish_reason}).")
+    return _strip_markdown_fences("\n".join(texts))
+
+
+def _parse_json_dict(raw_text: str) -> Dict[str, Any]:
+    """Parse JSON safely, unwrapping a single-element list if Gemini returns one."""
+    parsed = json.loads(raw_text)
+    if isinstance(parsed, list):
+        parsed = parsed[0] if parsed and isinstance(parsed[0], dict) else {}
+    if not isinstance(parsed, dict):
+        raise ValueError("Gemini did not return a JSON object.")
+    return parsed
+
+
+def _post_gemini_with_fallback(build_payload_fn, timeout: int = 60) -> str:
+    """Execute a Gemini generateContent request with retries and model fallback on 503/429/500."""
+    api_key = _get_api_key()
+    headers = {"Content-Type": "application/json"}
+    last_error = None
+
+    for model in _get_model_candidates():
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        payload = build_payload_fn()
+
+        for attempt in range(2):
+            try:
+                response = requests.post(url, json=payload, headers=headers, timeout=timeout)
+                if response.status_code in (503, 429, 500, 404):
+                    last_error = f"{model} ({response.status_code}): {response.text[:200]}"
+                    if response.status_code in (404, 503, 429):
+                        # Wait briefly once, then fall back to next model on second failure
+                        if attempt == 0 and response.status_code != 404:
+                            time.sleep(1.5)
+                            continue
+                        break
+                    time.sleep(1.5)
+                    continue
+                response.raise_for_status()
+                data = response.json()
+                if "usageMetadata" in data:
+                    add_token_usage(data["usageMetadata"].get("totalTokenCount", 0))
+                return _extract_candidate_text(data)
+            except requests.exceptions.Timeout:
+                last_error = f"{model}: Timeout"
+                if attempt == 0:
+                    time.sleep(1.5)
+                    continue
+            except requests.exceptions.HTTPError as e:
+                last_error = f"{model}: {e} - {e.response.text[:200] if e.response is not None else ''}"
+                break
+
+    raise ValueError(f"Gemini API failed across fallback models. Last error: {last_error}")
 
 
 def call_gemini(prompt: str, json_mode: bool = False, temperature: float = 0.2) -> str:
-    """Call Gemini text API with automatic retry on transient errors."""
-    api_key = _get_api_key()
-    model = _get_model_name()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    """Call Gemini text API with automatic retry and fallback on transient errors."""
+    def _build():
+        p = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": temperature},
+        }
+        if json_mode:
+            p["generationConfig"]["responseMimeType"] = "application/json"
+        return p
 
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": temperature},
-    }
-    if json_mode:
-        payload["generationConfig"]["responseMimeType"] = "application/json"
-
-    headers = {"Content-Type": "application/json"}
-
-    last_error = None
-    for attempt in range(3):
-        try:
-            response = requests.post(url, json=payload, headers=headers, timeout=60)
-            if response.status_code in (503, 429, 500):
-                time.sleep(2 ** (attempt + 1))
-                last_error = f"{response.status_code}: {response.text[:200]}"
-                continue
-            response.raise_for_status()
-            data = response.json()
-            if "usageMetadata" in data:
-                add_token_usage(data["usageMetadata"].get("totalTokenCount", 0))
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-            return _strip_markdown_fences(raw_text)
-        except requests.exceptions.Timeout:
-            last_error = "Timeout"
-            if attempt < 2:
-                time.sleep(2 ** (attempt + 1))
-                continue
-        except requests.exceptions.HTTPError as e:
-            last_error = str(e)
-            if attempt < 2:
-                time.sleep(2 ** (attempt + 1))
-                continue
-            raise
-    raise ValueError(f"Gemini API failed after 3 retries. Last error: {last_error}")
+    return _post_gemini_with_fallback(_build, timeout=60)
 
 
-def call_gemini_vision(prompt: str, image_bytes: bytes, json_mode: bool = False) -> str:
+def call_gemini_vision(prompt: str, image_bytes: bytes, json_mode: bool = False, mime_type: str = "") -> str:
     """Call Gemini with an image (multimodal) for poster/flyer analysis."""
-    api_key = _get_api_key()
-    model = _get_model_name()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-
+    detected_mime = mime_type or _detect_image_mime_type(image_bytes)
     b64_image = base64.b64encode(image_bytes).decode("utf-8")
 
-    payload = {
-        "contents": [{
-            "parts": [
-                {"text": prompt},
-                {"inline_data": {"mime_type": "image/png", "data": b64_image}},
-            ]
-        }],
-        "generationConfig": {"temperature": 0.1},
-    }
-    if json_mode:
-        payload["generationConfig"]["responseMimeType"] = "application/json"
+    def _build():
+        p = {
+            "contents": [{
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": detected_mime, "data": b64_image}},
+                ]
+            }],
+            "generationConfig": {"temperature": 0.1},
+        }
+        if json_mode:
+            p["generationConfig"]["responseMimeType"] = "application/json"
+        return p
 
-    headers = {"Content-Type": "application/json"}
+    return _post_gemini_with_fallback(_build, timeout=90)
 
-    last_error = None
-    for attempt in range(3):
-        try:
-            response = requests.post(url, json=payload, headers=headers, timeout=90)
-            if response.status_code in (503, 429, 500):
-                time.sleep(2 ** (attempt + 1))
-                last_error = f"{response.status_code}: {response.text[:200]}"
-                continue
-            response.raise_for_status()
-            data = response.json()
-            if "usageMetadata" in data:
-                add_token_usage(data["usageMetadata"].get("totalTokenCount", 0))
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-            return _strip_markdown_fences(raw_text)
-        except requests.exceptions.Timeout:
-            last_error = "Timeout"
-            if attempt < 2:
-                time.sleep(2 ** (attempt + 1))
-                continue
-        except requests.exceptions.HTTPError as e:
-            last_error = str(e)
-            if attempt < 2:
-                time.sleep(2 ** (attempt + 1))
-                continue
-            raise
-    raise ValueError(f"Gemini Vision API failed after 3 retries. Last error: {last_error}")
 
 def call_gemini_pdf(prompt: str, pdf_bytes: bytes, json_mode: bool = False) -> str:
     """Call Gemini with a PDF for robust text extraction."""
-    api_key = _get_api_key()
-    model = _get_model_name()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-
     b64_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
 
-    payload = {
-        "contents": [{
-            "parts": [
-                {"text": prompt},
-                {"inline_data": {"mime_type": "application/pdf", "data": b64_pdf}},
-            ]
-        }],
-        "generationConfig": {"temperature": 0.1},
-    }
-    if json_mode:
-        payload["generationConfig"]["responseMimeType"] = "application/json"
+    def _build():
+        p = {
+            "contents": [{
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "application/pdf", "data": b64_pdf}},
+                ]
+            }],
+            "generationConfig": {"temperature": 0.1},
+        }
+        if json_mode:
+            p["generationConfig"]["responseMimeType"] = "application/json"
+        return p
 
-    headers = {"Content-Type": "application/json"}
-
-    last_error = None
-    for attempt in range(3):
-        try:
-            response = requests.post(url, json=payload, headers=headers, timeout=120)
-            if response.status_code in (503, 429, 500):
-                time.sleep(2 ** (attempt + 1))
-                last_error = f"{response.status_code}: {response.text[:200]}"
-                continue
-            response.raise_for_status()
-            data = response.json()
-            if "usageMetadata" in data:
-                add_token_usage(data["usageMetadata"].get("totalTokenCount", 0))
-            raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
-            return _strip_markdown_fences(raw_text)
-        except requests.exceptions.Timeout:
-            last_error = "Timeout"
-            if attempt < 2:
-                time.sleep(2 ** (attempt + 1))
-                continue
-        except requests.exceptions.HTTPError as e:
-            last_error = str(e)
-            if attempt < 2:
-                time.sleep(2 ** (attempt + 1))
-                continue
-            raise
-    raise ValueError(f"Gemini API failed after 3 retries. Last error: {last_error}")
+    return _post_gemini_with_fallback(_build, timeout=120)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -229,16 +232,16 @@ JOB DESCRIPTION:
 {jd_text[:4000]}"""
 
     result = call_gemini(prompt, json_mode=True, temperature=0.1)
-    data = json.loads(result)
+    data = _parse_json_dict(result)
     return ExtractedInfo(
-        email=data.get("email", ""),
-        job_title=data.get("job_title", ""),
-        company_name=data.get("company_name", ""),
-        job_description=data.get("job_description", ""),
+        email=data.get("email") or "",
+        job_title=data.get("job_title") or "",
+        company_name=data.get("company_name") or "",
+        job_description=data.get("job_description") or "",
     )
 
 
-def extract_from_poster(image_bytes: bytes) -> ExtractedInfo:
+def extract_from_poster(image_bytes: bytes, mime_type: str = "") -> ExtractedInfo:
     """Use Gemini Vision to scan a poster/flyer and extract job details."""
     prompt = """Analyze this job posting image/flyer/advertisement carefully.
 
@@ -250,13 +253,13 @@ Extract ALL of the following information from the image:
 
 Return ONLY a JSON object with those 4 keys. If any field cannot be found, use an empty string ""."""
 
-    result = call_gemini_vision(prompt, image_bytes, json_mode=True)
-    data = json.loads(result)
+    result = call_gemini_vision(prompt, image_bytes, json_mode=True, mime_type=mime_type)
+    data = _parse_json_dict(result)
     return ExtractedInfo(
-        email=data.get("email", ""),
-        job_title=data.get("job_title", ""),
-        company_name=data.get("company_name", ""),
-        job_description=data.get("job_description", ""),
+        email=data.get("email") or "",
+        job_title=data.get("job_title") or "",
+        company_name=data.get("company_name") or "",
+        job_description=data.get("job_description") or "",
     )
 
 
@@ -297,82 +300,146 @@ Return ONLY a JSON array of objects, e.g. [{"role": "...", "company": "...", "hr
 # EMAIL GENERATION FUNCTIONS
 # ══════════════════════════════════════════════════════════════════
 
+def _pick_cold_email_strategy(target_role: str) -> tuple:
+    """Pick varied project pairings, opening styles, and subject styles so cold emails never repeat."""
+    role_lower = (target_role or "").lower()
+
+    if any(k in role_lower for k in ["ml", "machine learning", "data scien", "analytics", "forecast", "risk"]):
+        pairings = [
+            "Pair the PASE energy forecasting project (XGBoost 0.959 R², Dockerized FastAPI + React) with the Credit Risk Modelling system (SMOTE raising Recall from 72% to 94%, tuned via Optuna and tracked in MLflow).",
+            "Pair the DataPointer Technologies ML internship (EDA on 10,000+ records, k-fold CV benchmarking) with the Credit Risk Modelling pipeline (Optuna hyperparameter tuning + MLflow experiment tracking).",
+            "Pair the PASE time-series forecasting platform (XGBoost/Random Forest, Docker, FastAPI) with the Konkan Railway SQL automation engine (PostgreSQL schema mapping + injection-safe FastAPI).",
+        ]
+    elif any(k in role_lower for k in ["backend", "python", "software", "sde", "full stack", "fullstack", "api", "sql"]):
+        pairings = [
+            "Pair the Konkan Railway No-Code SQL Generation Engine (Python, PyPika, PostgreSQL metadata mapping, injection-safe FastAPI) with the Dockerized FastAPI + React backend built for PASE.",
+            "Pair the Konkan Railway FastAPI + PostgreSQL SQL engine with the Infosys Springboard backend (FastAPI + Supabase PostgreSQL powering a multi-agent workflow).",
+            "Pair the PASE Dockerized FastAPI service (serving ML predictions to a React dashboard) with the Innomatics batch-inference LLM APIs.",
+        ]
+    else:
+        pairings = [
+            "Pair the Innomatics Research Labs Agentic AI internship (LangChain/LangGraph RAG workflows, CoT/few-shot prompting, FastAPI batch inference) with the Konkan Railway No-Code SQL Generation Engine (Python, PyPika, PostgreSQL, injection-safe FastAPI).",
+            "Pair the Infosys Springboard 7-agent LangGraph + Pinecone RAG platform (FastAPI + Supabase) with the PASE Dockerized energy forecasting system (XGBoost 0.959 R², FastAPI + React).",
+            "Pair the Innomatics Agentic AI workflows (RAG + prompt engineering + FastAPI) with the Credit Risk Modelling pipeline (XGBoost, Optuna tuning, MLflow tracking).",
+            "Pair the Infosys Springboard multi-agent LangGraph platform with the Konkan Railway automated SQL engine (PostgreSQL + PyPika + FastAPI).",
+        ]
+
+    openers = [
+        "Open by referencing what the company/team is building (from Company Info if provided) and why you're reaching out about engineering roles.",
+        "Open directly as an AI & Data Science engineer based in Pune exploring opportunities with their engineering team.",
+        "Open with a concise, natural intro connecting your hands-on Python/AI engineering background to the target role at their company.",
+    ]
+
+    subject_styles = [
+        f"{target_role or 'AI / ML Engineer'} Inquiry - {{sender_name}}",
+        f"{{sender_name}} | {target_role or 'AI & Python Developer'}",
+        f"Exploring {target_role or 'AI / ML'} Opportunities at {{company}} - {{sender_name}}",
+    ]
+
+    return random.choice(pairings), random.choice(openers), random.choice(subject_styles)
+
+
 def generate_cold_email(
     resume_text: str, company_info: str, target_role: str,
-    sender_name: str, github_url: str, portfolio_url: str, linkedin_url: str = "", tone: str = "Natural and conversational builder",
+    sender_name: str, github_url: str, portfolio_url: str, linkedin_url: str = "",
+    tone: str = "Natural and conversational builder",
+    custom_ask: str = "",
 ) -> EmailDraftResponse:
-    """Generate an authentic, substantive, human cold outreach email (zero AI slop)."""
+    """Generate an authentic, varied, multi-project cold outreach email (zero AI slop)."""
     sender_name = sender_name.strip() if sender_name else "[Your Name]"
     links = []
     if portfolio_url and portfolio_url.strip(): links.append(f"Portfolio: {portfolio_url.strip()}")
     if github_url and github_url.strip(): links.append(f"GitHub: {github_url.strip()}")
     if linkedin_url and linkedin_url.strip(): links.append(f"LinkedIn: {linkedin_url.strip()}")
     links_str = " | ".join(links)
-    project_details = _load_project_details()
 
-    prompt = f"""You are {sender_name}, a software engineer / builder reaching out directly to someone at {company_info or "the company"} about the {target_role or "AI Engineer"} role.
+    project_pairing, opener_angle, subject_template = _pick_cold_email_strategy(target_role)
+    clean_company = (company_info or "the team").strip()
+    suggested_subject = subject_template.format(sender_name=sender_name, company=clean_company[:35])
 
-Write a genuine, substantive cold outreach email. It must sound like an authentic developer talking about what they actually built—NOT an automated marketing bot, NOT a lazy 2-sentence telegram, and NOT a corporate ChatGPT cover letter.
+    custom_ask_section = ""
+    if custom_ask and custom_ask.strip():
+        custom_ask_section = f"""
+USER'S SPECIFIC ASK / CUSTOM INSTRUCTION (CRITICAL - INTEGRATE THIS):
+"{custom_ask.strip()}"
+Make sure to naturally weave this exact request, availability, or angle into the email body!
+"""
+
+    prompt = f"""You are {sender_name}, an AI & Data Science engineer based in Pune, Maharashtra, reaching out directly to someone at {clean_company} about potential {target_role or "AI Engineer"} opportunities.
+
+Write a genuine, high-credibility cold outreach email that feels freshly written by a real developer—NEVER repetitive, NEVER stuck on just one project, and ZERO corporate fluff.
+
+VARIETY & MULTI-PROJECT REQUIREMENT (CRITICAL):
+- {opener_angle}
+- PROJECT PAIRING TO HIGHLIGHT: {project_pairing}
+  You MUST mention BOTH complementary builds/internships from that pairing so the reader sees breadth across multiple real projects—NOT just a single project!
+- Keep it crisp and natural: explain what each of the 2 builds actually accomplishes in plain builder terms (no bloated buzzword lists).
 
 TARGET LENGTH & STRUCTURE:
-- Length: 65 to 95 words total across 3 short, clean paragraphs (separated by literal double newlines \\n\\n).
-- Paragraph 1 (1 sentence): Friendly, natural opening acknowledging the role at {company_info or "the team"}. (e.g. "Hi [Name]," followed by "Saw the {target_role or 'AI Engineer'} opening at {company_info or 'your team'} and wanted to drop a quick note.")
-- Paragraph 2 (2-3 sentences): Grounded technical meat. Describe ONE real project from your background that proves you can build:
-  * For GenAI / LLM / Agentic roles: Highlight building an academic project tracking platform with a 7-agent sequential LangGraph pipeline. Explain what it actually does (converts rough 2-line project ideas into full architecture blueprints, feasibility checks, and 12-week Gantt milestones), and mention your FastAPI backend, Pinecone RAG for document retrieval, and multi-model failover.
-  * For ML / Data Science / Forecasting roles: Highlight building a time-series energy forecasting model using XGBoost and Optuna tuning (0.959 R²), containerized with Docker and served via a FastAPI REST endpoint with MLflow tracking.
-  * Speak like a builder who wrote the code: mention what it actually does and how it was implemented.
-- Paragraph 3 (1-2 sentences): Connect your experience to their work, mention that your CV is attached, and offer a low-friction next step (e.g. "Given your focus on [relevant area], thought this might be relevant. I've attached my resume, and I'd be glad to share the GitHub repo or a quick demo if you're interested.")
-
+- Length: 85 to 115 words total across 3 clean, well-spaced paragraphs (separated by literal double newlines \\n\\n).
+- Paragraph 1 (1-2 sentences): Direct, polite opening. Greet by name if detected (or short brand name if company, e.g. "Hi [Brand] team,"). Mention you are based in Pune and interested in {target_role or "AI / ML"} roles on their team.
+- Paragraph 2 (2-3 sentences): Your 2 complementary projects/internships from the pairing above, plus 1 brief, natural note on how you work (e.g. enjoying debugging edge cases, experimenting with new architectures, or shipping reliable backend APIs).
+- Paragraph 3 (1 sentence): Short, effortless wrap-up confirming your resume is attached and your GitHub/projects are linked below (DO NOT paste raw URLs in the body). Invite a brief chat if relevant.
+{custom_ask_section}
 STRICT RULES:
-1. GREETING:
-   - If a person's first name is detected: "Hi [First Name],"
-   - If only company name is known: "Hi {company_info} team," or "Hey team,"
+1. LOCATION: State "based in Pune" (never "based in India" generically).
+2. GREETING:
+   - If recipient's first name is detected: "Hi [First Name],"
+   - If only company name is known: "Hi [Brand] team," (clean short brand name, never long legal entity names)
    - NEVER use "Dear Hiring Manager," or "Dear Sir/Madam,".
-2. ABSOLUTELY BANNED CORPORATE FLUFF & BOT TELEGRAPH PHRASES:
+3. SUBJECT LINE:
+   - Use a clear, professional subject line like: "{suggested_subject}"
+   - NEVER use "quick note re:" — it looks like vendor sales spam.
+4. BANNED CLICHÉS & META INTROS:
+   - "My background matches your core stack...", "My skills align with..."
    - "I am writing to express my enthusiastic interest / apply..."
    - "I hope this email finds you well..."
-   - "My name is ... and I am reaching out..."
+   - "My name is ... and I am reaching out to..."
    - "proven track record", "dynamic environment", "innovative team", "esteemed organization"
    - "leverage my skills", "valuable asset", "spearhead", "testament to", "robust", "state-of-the-art"
    - "available for an interview at your earliest convenience"
-   - Do NOT write hollow, clipped bot sentences like "You scale complex AI platforms, matching a workflow I shipped."
-3. PUNCTUATION:
+5. PUNCTUATION:
    - Never use em-dashes (— or --) or semicolons (;). Use standard commas, periods, and question marks.
-4. SIGN-OFF:
-   - CRITICAL: DO NOT include ANY sign-off, signature, "Best,", "Best regards", or your name at the end of the body. The system appends it automatically. End the body strictly with the final punctuation mark of your last sentence.
+6. SIGN-OFF:
+   - DO NOT include ANY sign-off, signature, "Best,", "Best regards", or your name at the end of the body. The system appends it automatically.
 
 Candidate Profile & Target:
 - Sender Name: {sender_name}
 - Target Role: {target_role if target_role else "AI Engineer"}
-- Company / Context: {company_info if company_info else "the team"}
+- Company / Context: {clean_company}
 - Tone: {tone}
 
 Return ONLY a JSON object:
 - "hiring_manager_name": First name of recipient if detected, else "team"
-- "company_name": "{company_info}"
-- "subject": natural, lower-friction subject line (e.g. "quick note re: {target_role} at {company_info}")
+- "company_name": "{clean_company}"
+- "subject": clear, professional subject line
 - "body": the 3-paragraph email body text (DO NOT use HTML tags. Use literal \\n\\n for paragraph breaks).
 
 RESUME & BACKGROUND:
-{resume_text[:12000]}
-{f"\nPROJECT DETAILS:\n{project_details}" if project_details else ""}"""
+{resume_text[:12000]}"""
 
-    result = call_gemini(prompt, json_mode=True, temperature=0.6)
-    data = json.loads(result)
+    result = call_gemini(prompt, json_mode=True, temperature=0.75)
+    data = _parse_json_dict(result)
     
     # Programmatically sanitize and append the signature
-    body = validate_email_body(data.get("body", "").strip(), sender_name)
+    body = validate_email_body((data.get("body") or "").strip(), sender_name)
     signature = f"\n\nBest,\n{sender_name}"
     if links_str:
         signature += f"\n{links_str}"
     
-    data["body"] = body + signature
-    return EmailDraftResponse(**data)
+    return EmailDraftResponse(
+        hiring_manager_name=data.get("hiring_manager_name") or "team",
+        company_name=data.get("company_name") or company_info,
+        subject=data.get("subject") or suggested_subject,
+        body=body + signature,
+    )
 
 
 def generate_jd_email(
     resume_text: str, jd_text: str, job_title: str, company_name: str,
-    sender_name: str, github_url: str, portfolio_url: str, linkedin_url: str = "", tone: str = "Natural and conversational builder",
+    sender_name: str, github_url: str, portfolio_url: str, linkedin_url: str = "",
+    tone: str = "Natural and conversational builder",
+    custom_ask: str = "",
 ) -> EmailDraftResponse:
     """Generate an authentic, substantive application email tailored to a job description (zero AI slop)."""
     sender_name = sender_name.strip() if sender_name else "[Your Name]"
@@ -383,67 +450,99 @@ def generate_jd_email(
     links_str = " | ".join(links)
     project_details = _load_project_details()
 
-    prompt = f"""You are {sender_name}, an engineer/builder reaching out about the '{job_title}' opening at '{company_name}'.
+    custom_ask_section = ""
+    if custom_ask and custom_ask.strip():
+        custom_ask_section = f"""
+APPLICANT'S SPECIFIC REQUEST / CUSTOM NOTES (CRITICAL - MUST INTEGRATE):
+"{custom_ask.strip()}"
+Make sure to naturally address or incorporate this instruction/ask in the email!
+"""
 
-Write a genuine, substantive outreach email tailored to this job description. It must sound like an authentic developer who actually read their requirements—NOT an automated marketing bot, NOT a lazy 2-sentence telegram, and NOT a corporate ChatGPT cover letter.
+    prompt = f"""You are {sender_name}, an AI & Data Science graduate based in Pune, Maharashtra, applying directly for the '{job_title}' role at '{company_name}'.
+
+MISSION:
+Think like BOTH a technical hiring recruiter/HR and a genuine, capable job-seeking developer.
+- HR wants: A subject line matching their exact instructions/role, location clarity (Pune based, immediate joining), concrete proof of matching technical skills, and attached CV.
+- The applicant wants: To stand out with real builder depth, authentic enthusiasm (love to learn, explore, problem-solve, collaborate), and ZERO corporate buzzwords.
 
 TARGET LENGTH & STRUCTURE:
-- Length: 65 to 95 words total across 3 short, clean paragraphs (separated by literal double newlines \\n\\n).
-- Paragraph 1 (1 sentence): Natural, friendly intro acknowledging the specific role at {company_name}. (e.g. "Hi [Name]," followed by "Saw the {job_title} opening at {company_name} and wanted to drop a quick note.")
-- Paragraph 2 (2-3 sentences): Grounded technical alignment. Analyze the JD requirements (e.g., Python, LLMs, Agents, REST APIs, RAG, ML, Docker) and highlight YOUR actual matching work with concrete substance:
-  * If the JD emphasizes AI/LLMs/Agents/RAG/Python: Highlight building your academic planning platform with a 7-agent sequential LangGraph pipeline. Explain what it does (converts rough 2-line ideas into complete architecture specs, feasibility analyses, and Gantt roadmaps) using FastAPI, Pinecone RAG for doc retrieval, and multi-model failover.
-  * If the JD emphasizes ML/Data Science/Forecasting/Pipelines: Highlight your time-series energy forecasting project with XGBoost and Optuna tuning (0.959 R²), containerized with Docker and served via FastAPI with MLflow tracking.
-  * Connect your real implementation choices directly to what the JD asks for.
-- Paragraph 3 (1-2 sentences): Natural wrap-up mentioning that your CV is attached, and offering a low-friction next step (e.g. "Given your team's focus on [1 specific thing from JD], thought my hands-on experience might be relevant. I've attached my resume, and I'd be glad to share the repo or run through a quick demo if you're interested.")
+- Length: 75 to 95 words total across 3 clean, well-spaced paragraphs (separated by literal double newlines \\n\\n).
+- AVOID BEING REPETITIVE OR OVERDONE: Do NOT default to only one project! Pick the **2 most relevant projects/internships** from the resume that match this specific JD, and do NOT cram 7 buzzwords into one sentence or use meta preambles ("My background matches your core stack...").
 
+- Paragraph 1 (1-2 sentences): Direct application intro & location alignment.
+  * State clearly that you are applying for the {job_title} opening at {company_name}.
+  * LOCATION RULE: The applicant is based in Pune, Maharashtra.
+    - If the JD is On-Site/WFO in Pune: State that you are based in Pune and available to join immediately for full-time on-site work.
+    - If the JD is Remote (India-wide): State that you are based in Pune and available to join immediately in a full-time remote capacity.
+    - NEVER say "I am based in India" generically; always state: "based in Pune".
+
+- Paragraph 2 (2-3 sentences): Grounded multi-project technical match & effortless builder drive:
+  * Jump straight into the work—NO meta intro ("My background aligns with your core stack...").
+  * Pick the **2 most relevant builds/internships** from the resume matching the JD's actual needs (e.g. Infosys multi-agent LangGraph/Pinecone RAG, Innomatics Agentic AI & CoT prompting, Konkan Railway Python/PyPika SQL generation + FastAPI, PASE XGBoost 0.959 R² + Docker/FastAPI, or Credit Risk Optuna/MLflow).
+  * Briefly describe what those 2 builds do, plus 1 crisp, authentic note on what you enjoy building/debugging.
+
+- Paragraph 3 (1 sentence): Short, natural wrap-up. Confirm your resume is attached and note that your GitHub/projects are linked below (DO NOT paste the raw URL in the body since it is already in the signature). Keep it effortless, e.g. "My resume is attached and my GitHub is linked below. Happy to walk through the projects if you'd like to chat."
+{custom_ask_section}
 STRICT RULES:
 1. GREETING:
-   - If recruiter/HR first name is visible in the JD: "Hi [First Name],"
-   - If company name is known: "Hi {company_name} team," or "Hey team,"
+   - If recruiter/HR first name is visible in the JD (e.g. Tejaswi, Ali): "Hi [First Name],"
+   - If company name is known: "Hi [Brand] team," (use short brand name, e.g. "Hi AiBridze team," not "Hi AiBridze Technologies team,")
    - NEVER use "Dear Hiring Manager," or "Dear Sir/Madam,".
-2. ABSOLUTELY BANNED CORPORATE FLUFF & BOT TELEGRAPH PHRASES:
-   - "I am writing to express my enthusiastic interest / apply..."
+2. SUBJECT LINE (CRITICAL - HR FILTERING):
+   - Check if the JD explicitly specifies a Subject line format (e.g. "Subject: Application – Python + AI/ML Developer" or "Subject: [Something]").
+     * If the JD explicitly provides a Subject line: USE THAT EXACT SUBJECT LINE and append " - {sender_name}"!
+       (e.g., if JD says 'Subject: Application – Python + AI/ML Developer', output: 'Application – Python + AI/ML Developer - {sender_name}')
+     * If no explicit subject instruction exists in JD:
+       Output: "Application: {job_title} - {sender_name}" (append " | Pune" if on-site in Pune).
+   - NEVER use "quick note re:" for a formal job application!
+3. BANNED PHRASES & META INTROS (INSTANT DISQUALIFICATION):
+   - "My background matches your core stack..."
+   - "My background directly aligns with..."
+   - "My skillset matches your requirements..."
+   - "I am writing to express my enthusiastic interest..."
    - "I hope this email finds you well..."
-   - "My background directly aligns with your requirements..."
    - "proven track record", "dynamic environment", "innovative team", "esteemed company"
    - "leverage my skills", "valuable asset", "spearhead", "testament to", "robust", "state-of-the-art"
    - "available for an interview at your earliest convenience"
-   - Do NOT write hollow, clipped bot sentences like "You scale complex AI platforms, matching a workflow I shipped."
-3. PUNCTUATION:
+4. PUNCTUATION:
    - Never use em-dashes (— or --) or semicolons (;). Use standard commas, periods, and question marks.
-4. SIGN-OFF:
-   - CRITICAL: DO NOT include ANY sign-off, signature, "Best,", "Best regards", or your name at the end of the body. The system appends it automatically. End the body strictly with the final punctuation mark of your last sentence.
+5. SIGN-OFF:
+   - DO NOT include ANY sign-off, signature, "Best,", "Best regards", or your name at the end of the body. The system appends it automatically. End the body strictly with the final punctuation mark of your last sentence.
 
 Candidate Profile & Target:
 - Sender Name: {sender_name}
 - Job Title: {job_title}
 - Company: {company_name}
+- Location: Pune, Maharashtra
 - Tone: {tone}
 
 Return ONLY a JSON object:
 - "hiring_manager_name": First name of recruiter/lead if detected in JD, else "team"
 - "company_name": "{company_name}"
-- "subject": natural, lower-friction subject line (e.g. "quick note re: {job_title} at {company_name}")
+- "subject": professional, HR-optimized application subject line (adhering strictly to any subject specified in JD)
 - "body": the 3-paragraph email body text (DO NOT use HTML tags. Use literal \\n\\n for paragraph breaks).
 
 RESUME & BACKGROUND:
 {resume_text[:12000]}
 
 JOB DESCRIPTION:
-{jd_text[:5000]}
-{f"\nPROJECT DETAILS:\n{project_details}" if project_details else ""}"""
+{jd_text[:5000]}"""
 
-    result = call_gemini(prompt, json_mode=True, temperature=0.6)
-    data = json.loads(result)
+    result = call_gemini(prompt, json_mode=True, temperature=0.65)
+    data = _parse_json_dict(result)
     
     # Programmatically sanitize and append the signature
-    body = validate_email_body(data.get("body", "").strip(), sender_name)
+    body = validate_email_body((data.get("body") or "").strip(), sender_name)
     signature = f"\n\nBest,\n{sender_name}"
     if links_str:
         signature += f"\n{links_str}"
     
-    data["body"] = body + signature
-    return EmailDraftResponse(**data)
+    return EmailDraftResponse(
+        hiring_manager_name=data.get("hiring_manager_name") or "team",
+        company_name=data.get("company_name") or company_name,
+        subject=data.get("subject") or f"Application: {job_title} - {sender_name}",
+        body=body + signature,
+    )
 
 
 def rewrite_email(original_body: str, app_type: str, company: str, resume_text: str, new_angle: str, sender_name: str = "", github_url: str = "", portfolio_url: str = "", linkedin_url: str = "") -> str:

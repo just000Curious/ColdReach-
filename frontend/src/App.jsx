@@ -44,15 +44,33 @@ export default function App() {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
-  // ── Load initial data ──
-  useEffect(() => {
-    getProfilesData().then(setProfilesData).catch(() => {});
-    getResumeStatus().then((r) => { setResumeReady(r.exists); setResumeText(r.text); }).catch(() => {});
-    loadApps();
-  }, []);
-
   const loadApps = useCallback(() => {
     getApplications().then(setApps).catch(() => {});
+  }, []);
+
+  // ── Load initial data (with retry in case backend is still booting) ──
+  useEffect(() => {
+    let cancelled = false;
+    async function loadInitialData(retries = 5) {
+      try {
+        const [prof, res, appList] = await Promise.all([
+          getProfilesData(),
+          getResumeStatus(),
+          getApplications(),
+        ]);
+        if (cancelled) return;
+        setProfilesData(prof);
+        setResumeReady(res.exists);
+        setResumeText(res.text);
+        setApps(appList);
+      } catch {
+        if (!cancelled && retries > 0) {
+          setTimeout(() => loadInitialData(retries - 1), 2000);
+        }
+      }
+    }
+    loadInitialData();
+    return () => { cancelled = true; };
   }, []);
 
   // Get current active profile

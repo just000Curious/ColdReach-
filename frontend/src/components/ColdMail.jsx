@@ -5,6 +5,7 @@ export default function ColdMail({ apps = [], profile, resumeText, onDraftCreate
   const [email, setEmail] = useState("");
   const [role, setRole] = useState("");
   const [companyInfo, setCompanyInfo] = useState("");
+  const [customAsk, setCustomAsk] = useState("");
   const [tone, setTone] = useState("Natural and conversational builder");
   const [error, setError] = useState("");
   const [selectedApp, setSelectedApp] = useState(null);
@@ -59,6 +60,7 @@ export default function ColdMail({ apps = [], profile, resumeText, onDraftCreate
         portfolio_url: profile.portfolio,
         linkedin_url: profile.linkedin,
         tone: tone,
+        custom_ask: customAsk,
       });
 
       const res = await addApplication({
@@ -73,6 +75,7 @@ export default function ColdMail({ apps = [], profile, resumeText, onDraftCreate
       setEmail("");
       setRole("");
       setCompanyInfo("");
+      setCustomAsk("");
       if (onDraftCreated) onDraftCreated(res.id);
     } catch (err) {
       toast(err.message, "error");
@@ -161,6 +164,17 @@ export default function ColdMail({ apps = [], profile, resumeText, onDraftCreate
           value={companyInfo}
           onChange={(e) => setCompanyInfo(e.target.value)}
           style={{ minHeight: 80 }}
+        />
+      </div>
+
+      <div className="form-group">
+        <label className="form-label">What to Ask For / Custom Notes (optional)</label>
+        <textarea
+          className="form-textarea"
+          placeholder="e.g. Ask for an internship, mention I am based in Pune, ask for a 15-min chat, or highlight a specific project..."
+          value={customAsk}
+          onChange={(e) => setCustomAsk(e.target.value)}
+          style={{ minHeight: 65 }}
         />
       </div>
 

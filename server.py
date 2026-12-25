@@ -70,6 +70,7 @@ class ColdMailRequest(BaseModel):
     portfolio_url: str = ""
     linkedin_url: str = ""
     tone: str = "Natural and conversational builder"
+    custom_ask: str = ""
 
 class JDRequest(BaseModel):
     resume_text: str
@@ -81,6 +82,7 @@ class JDRequest(BaseModel):
     override_email: str = ""
     override_title: str = ""
     tone: str = "Natural and conversational builder"
+    custom_ask: str = ""
 
 class PosterRequest(BaseModel):
     resume_text: str
@@ -91,6 +93,7 @@ class PosterRequest(BaseModel):
     override_email: str = ""
     override_title: str = ""
     tone: str = "Natural and conversational builder"
+    custom_ask: str = ""
 
 class FollowUpRequest(BaseModel):
     original_body: str
@@ -322,6 +325,7 @@ def gen_cold(req: ColdMailRequest):
             portfolio_url=req.portfolio_url,
             linkedin_url=req.linkedin_url,
             tone=req.tone,
+            custom_ask=req.custom_ask,
         )
         return {
             "hiring_manager_name": draft.hiring_manager_name,
@@ -352,6 +356,7 @@ def gen_jd(req: JDRequest):
             portfolio_url=req.portfolio_url,
             linkedin_url=req.linkedin_url,
             tone=req.tone,
+            custom_ask=req.custom_ask,
         )
         return {
             "extracted_email": extracted_email,
@@ -376,12 +381,16 @@ async def gen_poster(
     override_email: str = Form(""),
     override_title: str = Form(""),
     tone: str = Form("Natural and conversational builder"),
+    custom_ask: str = Form(""),
 ):
     try:
         img_bytes = await file.read()
+        if not img_bytes:
+            raise HTTPException(400, "Uploaded poster image is empty.")
 
-        # Step 1: Extract from image
-        info = extract_from_poster(img_bytes)
+        # Step 1: Extract from image (pass detected content_type if valid image mime)
+        mime_type = file.content_type if (file.content_type and file.content_type.startswith("image/")) else ""
+        info = extract_from_poster(img_bytes, mime_type=mime_type)
         extracted_email = override_email or info.email
         extracted_title = override_title or info.job_title
         extracted_company = info.company_name
@@ -391,13 +400,14 @@ async def gen_poster(
         draft = generate_jd_email(
             resume_text=resume_text,
             jd_text=extracted_jd or f"Job: {extracted_title} at {extracted_company}",
-            job_title=extracted_title,
-            company_name=extracted_company,
+            job_title=extracted_title or "AI Engineer",
+            company_name=extracted_company or "the team",
             sender_name=sender_name,
             github_url=github_url,
             portfolio_url=portfolio_url,
             linkedin_url=linkedin_url,
             tone=tone,
+            custom_ask=custom_ask,
         )
         return {
             "extracted_email": extracted_email,
@@ -409,8 +419,10 @@ async def gen_poster(
             "subject": draft.subject,
             "body": draft.body,
         }
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, f"Poster scan failed: {e}")
 
 @app.post("/api/generate/followup")
 def gen_followup(req: FollowUpRequest):

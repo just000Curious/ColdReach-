@@ -6,6 +6,7 @@ export default function FromPoster({ profile, resumeText, onDraftCreated, toast,
   const [preview, setPreview] = useState(null);
   const [overrideEmail, setOverrideEmail] = useState("");
   const [overrideTitle, setOverrideTitle] = useState("");
+  const [customAsk, setCustomAsk] = useState("");
   const [tone, setTone] = useState("Natural and conversational builder");
   const [showOverride, setShowOverride] = useState(false);
   const [error, setError] = useState("");
@@ -60,6 +61,7 @@ export default function FromPoster({ profile, resumeText, onDraftCreated, toast,
         override_email: overrideEmail,
         override_title: overrideTitle,
         tone: tone,
+        custom_ask: customAsk,
       });
 
       setExtracted({
@@ -88,6 +90,7 @@ export default function FromPoster({ profile, resumeText, onDraftCreated, toast,
       setPreview(null);
       setOverrideEmail("");
       setOverrideTitle("");
+      setCustomAsk("");
       if (onDraftCreated) onDraftCreated(res.id);
     } catch (err) {
       toast(err.message, "error");
@@ -146,6 +149,17 @@ export default function FromPoster({ profile, resumeText, onDraftCreated, toast,
             </div>
           </div>
         )}
+      </div>
+
+      <div className="form-group" style={{ marginBottom: 16 }}>
+        <label className="form-label">Specific Ask / Custom Notes (optional)</label>
+        <textarea
+          className="form-textarea"
+          placeholder="e.g. Mention I am based in Pune and available for WFO immediately, ask for a 15-min chat, or highlight a specific project..."
+          value={customAsk}
+          onChange={(e) => setCustomAsk(e.target.value)}
+          style={{ minHeight: 65 }}
+        />
       </div>
 
       <div className="form-group" style={{ marginBottom: 16 }}>

@@ -10,7 +10,19 @@ export default function Sidebar({ profilesData, setProfilesData, resumeReady, se
   const fileInputRef = useRef(null);
 
   useEffect(() => {
-    getStatus().then(setStatus).catch(() => { });
+    let cancelled = false;
+    async function loadStatus(retries = 5) {
+      try {
+        const s = await getStatus();
+        if (!cancelled) setStatus(s);
+      } catch {
+        if (!cancelled && retries > 0) {
+          setTimeout(() => loadStatus(retries - 1), 2000);
+        }
+      }
+    }
+    loadStatus();
+    return () => { cancelled = true; };
   }, []);
 
   // Resume upload moved to Settings.jsx
@@ -47,7 +59,7 @@ export default function Sidebar({ profilesData, setProfilesData, resumeReady, se
         company: lead.company,
         role: lead.role,
         email: lead.hr_email,
-        subject: `quick question re: ${lead.role} at ${lead.company}`,
+        subject: `${lead.role} Opportunity - ${activeProfile.name}`,
         body: ""
       });
       const appId = appRes.id;
@@ -67,7 +79,7 @@ export default function Sidebar({ profilesData, setProfilesData, resumeReady, se
       // 3. Update application with generated body
       await updateApplication(appId, {
         body: genRes.body,
-        subject: genRes.subject || `quick question re: ${lead.role}`
+        subject: genRes.subject || `${lead.role} Opportunity - ${activeProfile.name}`
       });
 
       toast(`Draft created for ${lead.company}!`, "success");
